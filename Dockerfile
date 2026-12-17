@@ -14,6 +14,9 @@
 
 # substrate-scope: one static binary with the front end embedded.
 FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS build
+# The golang image sets GOTOOLCHAIN=local; auto fetches go.mod's Go when a
+# cached image is an older patch than go.mod asks for.
+ENV GOTOOLCHAIN=auto
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
