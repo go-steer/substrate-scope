@@ -154,6 +154,43 @@ window.MastState.createSession = (function () {
     // every wake that wasn't alert-driven.
     lastWakeAt: null,
 
+    // Last `guardrail-trip` event (v1.13.0 §2.10), or null.
+    //   { guardrail, reason, haltedTurn, eventId, receivedAt }
+    //
+    // A trip is not a halt. Since core-agent#1049 a per-turn cost trip
+    // ends one turn and leaves the session running, and there is
+    // deliberately no halted_session field: GET /guardrails `halted` is
+    // the only authority on whether the session is refusing turns. So
+    // this records what was announced, verbatim, and nothing here may
+    // read it as "the session is halted".
+    //
+    // `haltedTurn` is read off the wire and never defaulted: the spec
+    // says the field is always present, and a consumer that inferred
+    // false from absence would stop suppressing the cancel that follows
+    // a cut (v0.6 plan §2). An absent key is stored as null — unknown.
+    lastGuardrailTrip: null,
+
+    // Last `watchdog-alert` event (v1.21.0, core-agent#713), or null.
+    //   { signal, severity, scope, reason, cleared, receivedAt }
+    // Non-terminal: early cost-rate and near-duplicate tool-call warnings
+    // before any ceiling or halt.
+    lastWatchdogAlert: null,
+
+    // Last GET /guardrails body, or null until one is read. Its `halted` is
+    // the only authority on whether the session refuses turns (v0.6 #111);
+    // the per-guardrail `tripped` / `reason` say which and why.
+    guardrails: null,
+
+    // Last GET /sessions/{sid}/agents rows — the LIVE subagent roster
+    // (v0.7 #138), not the configured one /subagents reads — or null
+    // until one is read. Each row is the producer's, verbatim:
+    //   { id, name, status, started_at, parent_session_id?,
+    //     last_report?, next_wake_at?, wake_detail? }
+    // `status` is running | completed | failed | stopped | deferred, and
+    // a row still `running` while it sleeps on a scheduled wake carries
+    // `next_wake_at` (1.20.0). Absent keys are unknown, as everywhere.
+    agents: null,
+
     // GET /whoami — who the backend thinks this caller is. Null until
     // someone asks; nobody asks automatically, because it is a second
     // round trip for a fact `capabilities.caller_id` already carries
@@ -214,6 +251,18 @@ window.MastState.createSession = (function () {
   // label and currentSession are known before the first frame arrives,
   // and a terminal that had to set them after the fact would render one
   // frame of the wrong prefix.
+  // Protocol v1.22.0 (core-agent#939) switched optional time.Time fields
+  // to omitzero so unset timestamps are omitted instead of serialized as
+  // Go's year-1 zero instant ("0001-01-01T00:00:00Z"). Mixed-vintage
+  // daemons can emit either, so normalize both to null.
+  const ZERO_TIME_RE = /^0001-01-01T00:00:00(\.0+)?Z$/;
+  function nonZeroTimestamp(v) {
+    if (typeof v !== 'string') return null;
+    const s = v.trim();
+    if (!s || ZERO_TIME_RE.test(s)) return null;
+    return s;
+  }
+
   function createSession(opts) {
     const cfg = opts || {};
     const initialSessionState = { ...baseSessionState, ...cfg };
@@ -292,7 +341,7 @@ window.MastState.createSession = (function () {
           paused,
           // `at` is the transition; on a resume there's no "since" left
           // to hold, so it clears rather than going stale.
-          since: paused ? d.at || null : null,
+          since: paused ? nonZeroTimestamp(d.at) : null,
           reason: paused ? d.reason || '' : '',
           // Absent `interrupted` on a paused frame means false — a
           // plain /pause, or an interrupt that landed while idle.
@@ -317,7 +366,7 @@ window.MastState.createSession = (function () {
       store.set({
         pause: {
           paused,
-          since: paused ? st.paused_since || s.pause.since || null : null,
+          since: paused ? nonZeroTimestamp(st.paused_since) || s.pause.since || null : null,
           reason: paused ? st.pause_reason || s.pause.reason || '' : '',
           interrupted: paused ? !!st.interrupted : false,
           // A poll reports the gate, not how it last opened; keep what
@@ -377,6 +426,54 @@ window.MastState.createSession = (function () {
     // by design — see the note on lastWakeAt.
     function recordWake(at) {
       store.set({ lastWakeAt: at || null });
+    }
+
+    // applyGuardrails stores a GET /guardrails body verbatim.
+    function applyGuardrails(body) {
+      store.set({ guardrails: body && typeof body === 'object' ? { ...body } : null });
+    }
+
+    // applyAgents stores a live roster read. Anything that isn't a row
+    // with a name is dropped rather than drawn as a nameless subagent.
+    function applyAgents(rows) {
+      store.set({
+        agents: Array.isArray(rows)
+          ? rows
+              .filter((r) => r && typeof r === 'object' && typeof r.name === 'string' && r.name)
+              .map((r) => ({ ...r }))
+          : null,
+      });
+    }
+
+    // recordGuardrailTrip consumes a `guardrail-trip` frame (v1.13.0
+    // §2.10). Stored, not interpreted — see the note on lastGuardrailTrip.
+    function recordGuardrailTrip(data) {
+      const d = data || {};
+      store.set({
+        lastGuardrailTrip: {
+          guardrail: typeof d.guardrail === 'string' ? d.guardrail : '',
+          reason: typeof d.reason === 'string' ? d.reason : '',
+          haltedTurn: typeof d.halted_turn === 'boolean' ? d.halted_turn : null,
+          eventId: typeof d.event_id === 'string' ? d.event_id : '',
+          receivedAt: new Date().toISOString(),
+        },
+      });
+    }
+
+    // recordWatchdogAlert consumes a `watchdog-alert` frame (v1.21.0,
+    // core-agent#713). Non-terminal advisory or critical watchdog signal.
+    function recordWatchdogAlert(data) {
+      const d = data || {};
+      store.set({
+        lastWatchdogAlert: {
+          signal: typeof d.signal === 'string' ? d.signal : '',
+          severity: typeof d.severity === 'string' ? d.severity : '',
+          scope: typeof d.scope === 'string' ? d.scope : '',
+          reason: typeof d.reason === 'string' ? d.reason : '',
+          cleared: d.cleared === true,
+          receivedAt: new Date().toISOString(),
+        },
+      });
     }
 
     function setSessions(sessions) {
@@ -462,6 +559,10 @@ window.MastState.createSession = (function () {
       applyPauseStatus,
       applyStatusSnapshot,
       recordWake,
+      recordGuardrailTrip,
+      recordWatchdogAlert,
+      applyGuardrails,
+      applyAgents,
       setSessions,
       setCurrentSession,
       setCurrentModel,

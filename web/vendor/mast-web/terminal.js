@@ -138,13 +138,74 @@ window.MastTerminal = (function () {
   // A turn that ended because somebody stopped it. Its own type, so the
   // places that catch a failed turn can tell "it broke" from "it was
   // asked to stop" without matching on a message string.
+  //
+  // `absorbed` is a cancel a guardrail caused and its trip already
+  // explained (1.13.0 §2.10): the turn ends, and says nothing more.
   class TurnCanceled extends Error {
-    constructor() {
+    constructor(absorbed, cutBy) {
       super('turn canceled');
       this.name = 'TurnCanceled';
+      this.absorbed = !!absorbed;
+      this.cutBy = typeof cutBy === 'string' ? cutBy : '';
     }
   }
   const CANCELED_LINE = 'Turn canceled.';
+  // 1.19.0's turn-error carries `cut_by` when a guardrail's cut caused the
+  // cancel — for a refusal storm, the only in-band sign there is. Said
+  // when the wire says it, never guessed when it doesn't.
+  function canceledLine(cutBy) {
+    return cutBy ? 'Turn canceled (cut by ' + cutBy + ').' : CANCELED_LINE;
+  }
+
+  // A prompt sent to a guardrail-halted session. It reaches the inbox and
+  // runs after the reset (core-agent#1040), so it is neither a failure nor
+  // a turn — and nothing on the stream will ever end a turn waiting on it.
+  class TurnQueued extends Error {
+    constructor() {
+      super('queued — the session is halted');
+      this.name = 'TurnQueued';
+    }
+  }
+  const QUEUED_LINE =
+    'The session is halted, so your message is queued. It runs as soon as the guardrail ' +
+    'is reset, by you or by anyone else on this session. /guardrails reset clears it.';
+
+  // What a tool row should say, from the result alone (#108).
+  //
+  // core-agent#1154 keeps a subagent's result when it called
+  // return_result and its run THEN failed (a 429, a stream error): the
+  // map carries `output`, the deliverable, and `run_error`, a separate
+  // fact about the run. That is "delivered, with a warning" — not a
+  // failure. A red ✗ would tell the operator the result is junk, which is
+  // the misreading #1002 fixed for the model.
+  //
+  // Keyed on any non-empty string `run_error`, never on the tool name, so
+  // any tool can adopt it. A real tool error still wins. A result that
+  // doesn't parse is simply not a warning. Not version-gated: it's a
+  // result-map key, and an older daemon just never sends it.
+  function toolOutcome(errMsg, resultJSON) {
+    if (errMsg) return { failed: true, warning: '' };
+    let parsed = null;
+    try {
+      parsed = resultJSON ? JSON.parse(resultJSON) : null;
+    } catch {
+      parsed = null;
+    }
+    const re =
+      parsed && typeof parsed === 'object' && typeof parsed.run_error === 'string'
+        ? parsed.run_error
+        : '';
+    return { failed: false, warning: oneLine(re) };
+  }
+
+  // Whitespace-collapsed and capped, like the other one-line notes in a row.
+  function oneLine(s) {
+    const t = String(s || '')
+      .split(/\s+/)
+      .filter(Boolean)
+      .join(' ');
+    return t.length > 160 ? t.slice(0, 159) + '…' : t;
+  }
 
   function describeError(e, prefix) {
     const Drain = window.AttachClient && window.AttachClient.BackendDrainingError;
@@ -311,7 +372,14 @@ window.MastTerminal = (function () {
     // Renderer-only state, which stays in the closure because nothing
     // outside the transcript can do anything with it: a DOM handle, a
     // half-priced turn, and two flags about how to draw the next row.
+    // event_ids of failures already drawn (v0.6 #114): a row and its typed
+    // frame are one failure. Lives as long as the terminal does.
+    const seenFailures = new Set();
+
     const ui = {
+      // Armed by a guardrail-trip with halted_turn:true; spent on the next
+      // turn-error and dropped at the turn boundary (v0.6 #111).
+      absorbCancel: false,
       // 'pause' or 'resume' while this tab's own request for that
       // transition is in flight. See "The hold" for why.
       holdRequest: null,
@@ -376,6 +444,17 @@ window.MastTerminal = (function () {
     shell.append(prefix, caret, input, sendBtn, stopBtn);
     inputRow.appendChild(shell);
 
+    // Inline / autocomplete (v0.7 #43). Anchored to the prompt and
+    // opening upward, over the transcript: below the prompt is the
+    // status line and then the panel's edge, which would clip it.
+    const suggest = mk('div', 'term-suggest');
+    suggest.hidden = true;
+    suggest.setAttribute('role', 'listbox');
+    suggest.id = 'term-suggest-' + Math.random().toString(36).slice(2, 10);
+    input.setAttribute('aria-autocomplete', 'list');
+    input.setAttribute('aria-controls', suggest.id);
+    inputRow.appendChild(suggest);
+
     // The hold banner (v1.5.0 §2.8, #70). Between the transcript and
     // the prompt, because that is the order the questions arrive in —
     // what happened, what you can do about it, where you type — and
@@ -398,6 +477,32 @@ window.MastTerminal = (function () {
     holdActions.append(contBtn, abandonBtn, holdHint);
     holdBar.append(holdWhy, holdDetail, holdActions);
 
+    // The guardrail halt (1.13.0, v0.6 #111). Same slot as the hold, for
+    // the same reason, and a different thing: a hold waits for a verb, a
+    // halt waits for a RESET, and until it gets one every turn is refused.
+    // Drawn from GET /guardrails `halted` only — a `guardrail-trip` frame
+    // is not a halt (a per-turn cost trip, core-agent#1049, ends one turn
+    // and leaves the session running). No reset button: the producer's
+    // reason names the way out, verbatim, and /guardrails reset is the
+    // command that takes it.
+    const haltBar = mk('div', 'term-halt');
+    haltBar.hidden = true;
+    const haltWhy = mk('div', 'term-halt-why', 'HALTED');
+    const haltDetail = mk('div', 'term-halt-detail');
+    const haltHint = mk(
+      'div',
+      'term-halt-hint',
+      'No turn runs until this is reset. Messages you send are queued and run after the reset. ' +
+        '/guardrails reset clears it.'
+    );
+    haltBar.append(haltWhy, haltDetail, haltHint);
+
+    // The running-subagents bar (v0.7 #139). Under the hold and halt
+    // banners, over the prompt: what is still going on in the background
+    // of this session, without typing /subagents. See renderAgents().
+    const agentsBar = mk('div', 'term-agents');
+    agentsBar.hidden = true;
+
     const statusRow = mk('div', 'term-status');
     const sConn = mk('span', 'term-stat term-conn', '⬤ disconnected');
     const sModel = mk('span', 'term-stat', '—');
@@ -412,9 +517,13 @@ window.MastTerminal = (function () {
     const sRun = mk('span', 'term-stat term-inflight', '⟳ turn in flight');
     sRun.hidden = true;
     sRun.title = 'The agent is working on a turn this browser did not dispatch';
-    statusRow.append(sConn, sModel, sTurns, sCost, sElapsed, sRun);
+    // The subagent count (v0.7 #139): what survives when the bar is
+    // squeezed to one row in a parked spatial panel.
+    const sAgents = mk('span', 'term-stat term-subagents');
+    sAgents.hidden = true;
+    statusRow.append(sConn, sModel, sTurns, sCost, sElapsed, sRun, sAgents);
 
-    root.append(screen, holdBar, inputRow, statusRow);
+    root.append(screen, holdBar, haltBar, agentsBar, inputRow, statusRow);
     setPrefix();
 
     // ── Rendering (ported from app.js, bound to `out`) ───────────────
@@ -617,19 +726,58 @@ window.MastTerminal = (function () {
       if (frame.source) meta.push('source ' + frame.source);
       if (meta.length) div.appendChild(mk('div', 'perms-meta', meta.join('  ·  ')));
 
+      // An auto-mode prompt the approver model looked at and passed to a
+      // person (v1.18.0, core-agent#1175). Its reason is MODEL OUTPUT,
+      // and arguments planted in the call can steer it ("routine, safe to
+      // always allow"), so it is quoted and attributed to the model by
+      // name — never rendered as if the daemon said it.
+      const escalated = typeof frame.approver_model === 'string' && frame.approver_model !== '';
+      if (escalated) {
+        const note = mk('div', 'perms-escalated');
+        note.appendChild(
+          mk(
+            'div',
+            'perms-escalated-head',
+            'Passed to you by the approver model ' + frame.approver_model
+          )
+        );
+        if (frame.approver_reason) {
+          const q = mk('blockquote', 'perms-escalated-reason', frame.approver_reason);
+          q.title = "The approver model's words, not the daemon's";
+          note.appendChild(q);
+          note.appendChild(mk('div', 'perms-escalated-cite', '— ' + frame.approver_model));
+        }
+        div.appendChild(note);
+      }
+
       // Wire-stable decision strings from core-agent/pkg/attach/
-      // prompter.go's DecisionFromWire mapping.
+      // prompter.go's DecisionFromWire mapping. On an escalated prompt the
+      // daemon applies ANY allow as allow-once, so a wider one is not
+      // offered: a button whose answer is always downgraded is a button
+      // that misstates what it does.
       const actions = mk('div', 'perms-actions');
-      [
+      const choices = [
         ['DENY', 'deny'],
         ['ALLOW ONCE', 'allow-once'],
-        ['ALLOW SESSION', 'allow-session-tool'],
-      ].forEach(([label, decision]) => {
+      ];
+      if (!escalated) choices.push(['ALLOW SESSION', 'allow-session-tool']);
+      choices.forEach(([label, decision]) => {
         const b = mk('button', 'term-btn', label);
         b.type = 'button';
         b.addEventListener('click', () => resolvePermsRequest(div, frame, decision));
         actions.appendChild(b);
       });
+      // Deny with a reason the model reads (v1.15.0, core-agent#1165).
+      // Offered only where it will be heard: an older daemon ACCEPTS the
+      // field and drops it, and a reason the operator typed that the model
+      // never saw is the UI lying to them. Escalated prompts get it too.
+      if (typeof client.protocolAtLeast === 'function' && client.protocolAtLeast('1.15.0')) {
+        const b = mk('button', 'term-btn', 'DENY…');
+        b.type = 'button';
+        b.title = 'Deny, and tell the agent why';
+        b.addEventListener('click', () => denyWithReason(div, frame));
+        actions.appendChild(b);
+      }
       div.appendChild(actions);
 
       place(div);
@@ -640,19 +788,108 @@ window.MastTerminal = (function () {
     // Records the decision in the card before the POST, not after: the
     // operator gets immediate feedback, and a double-click can't send
     // two responses for one frame.
-    async function resolvePermsRequest(div, frame, decision) {
+    async function resolvePermsRequest(div, frame, decision, reason) {
       if (div.dataset.resolved) return;
       div.dataset.resolved = decision;
       const actions = div.querySelector('.perms-actions');
+      // Kept so a refused request can put them back: a 400 leaves the
+      // prompt pending upstream, and a card with no buttons on a prompt
+      // that is still waiting would be a dead end of its own.
+      const buttons = actions ? [...actions.childNodes] : [];
       if (actions) actions.replaceChildren(mk('span', 'perms-outcome', decision));
       const pr = connection.getPrompter();
       if (!pr) return;
       try {
-        const out = await pr.respond(frame.id, decision);
+        const out = await pr.respond(frame.id, decision, reason ? { reason } : undefined);
+        recordApplied(div, decision, out);
         recordApprover(div, out);
+        if (reason) div.appendChild(mk('div', 'perms-reason', 'reason: ' + reason));
       } catch (e) {
-        addSystemMessage(describeError(e, 'perms respond failed: '));
+        if (e && e.status === 400) {
+          if (actions) actions.replaceChildren(...buttons);
+          delete div.dataset.resolved;
+          addSystemMessage(describeError(e, 'Not sent, and the prompt is still waiting: '));
+          return;
+        }
+        recordNotTaken(div, e);
       }
+    }
+
+    // One line, at most 500 bytes once whitespace collapses — the
+    // server's own rule (MaxDenyReasonBytes), checked here so its 400 is
+    // a backstop rather than the experience. Cancel, or an empty box,
+    // sends nothing: DENY is the button for a deny without a reason.
+    const DENY_REASON_MAX_BYTES = 500;
+    function denyWithReason(div, frame) {
+      if (div.dataset.resolved) return;
+      const raw = window.prompt('Deny, with a reason the agent will read (one line):', '');
+      if (raw === null) return;
+      const reason = raw.split(/\s+/).filter(Boolean).join(' ');
+      if (!reason) return;
+      const bytes = new TextEncoder().encode(reason).length;
+      if (bytes > DENY_REASON_MAX_BYTES) {
+        addSystemMessage(
+          'That reason is ' +
+            bytes +
+            ' bytes; the limit is ' +
+            DENY_REASON_MAX_BYTES +
+            '. Nothing was sent, and the prompt is still waiting.'
+        );
+        return;
+      }
+      resolvePermsRequest(div, frame, 'deny', reason);
+    }
+
+    // What the daemon APPLIED, which is not always what was clicked
+    // (v1.17.0 core-agent#1179, v1.18.0 #1175): an always grant from a
+    // non-admin is applied for the session, and any allow on an escalated
+    // prompt is applied once. The click is drawn first for immediate
+    // feedback; the reply's `decision` replaces it, because the card is a
+    // record of what happened, not of what was asked for. A reply with no
+    // `decision` (pre-1.17.0) applied what it was sent, so the click stands.
+    function recordApplied(div, clicked, out) {
+      const applied =
+        out && typeof out.decision === 'string' && out.decision ? out.decision : clicked;
+      const el = div.querySelector('.perms-outcome');
+      if (!el) return;
+      el.textContent = applied;
+      div.dataset.resolved = applied;
+      if (out && out.downgraded === true) {
+        el.after(
+          mk('span', 'perms-downgraded', 'applied as ' + applied + ' (asked for ' + clicked + ')')
+        );
+      }
+    }
+
+    // A prompt that is gone (v1.14.0, core-agent#1088). The status is the
+    // answer to the one question a late approver has — did the action go
+    // ahead — and its two bodies prescribe different fixes, so each gets
+    // its own sentence. The outcome on the card stops claiming the click.
+    // Before 1.14.0 a cut prompt answered 404 "never issued", which says
+    // nothing a person can act on, so only a 1.14.0+ answer is read.
+    function recordNotTaken(div, e) {
+      const reads =
+        typeof client.protocolAtLeast === 'function' && client.protocolAtLeast('1.14.0');
+      const el = div.querySelector('.perms-outcome');
+      const body = (e && e.body) || '';
+      let say = '';
+      if (reads && e && e.status === 410) {
+        say = /expired/.test(body)
+          ? 'Not taken: your answer arrived after the prompt expired, so the action did not run. Answer sooner, or raise approval_timeout.'
+          : "Not taken: the prompt's turn ended before your answer arrived, so the action did not run. Answering sooner would not have helped; look at why the turn ended.";
+      } else if (reads && e && e.status === 404) {
+        say = 'Not taken: this prompt was already answered, or was not issued by this session.';
+      }
+      if (!say) {
+        addSystemMessage(describeError(e, 'perms respond failed: '));
+        return;
+      }
+      if (el) {
+        el.textContent = 'not taken';
+        el.classList.add('perms-not-taken');
+      }
+      div.dataset.resolved = 'not-taken';
+      addSystemMessage(say);
     }
 
     // What the daemon wrote in the audit log for the click that just
@@ -834,19 +1071,29 @@ window.MastTerminal = (function () {
 
     function completeToolMessage(el, latencyMs, errMsg, resultJSON) {
       if (!el) return;
+      const outcome = toolOutcome(errMsg, resultJSON);
       el.classList.remove('tool-pending');
       el.classList.add('tool-done');
-      if (errMsg) el.classList.add('tool-error');
+      if (outcome.failed) el.classList.add('tool-error');
 
       const icon = el.querySelector('.tool-icon');
       const verb = el.querySelector('.tool-verb');
       const latencyEl = el.querySelector('.tool-latency');
-      if (icon) icon.textContent = errMsg ? '✗' : '✓';
-      if (verb) verb.textContent = errMsg ? 'Failed' : 'Used';
+      if (icon) icon.textContent = outcome.failed ? '✗' : '✓';
+      if (verb) verb.textContent = outcome.failed ? 'Failed' : 'Used';
       if (latencyEl && latencyMs > 0) latencyEl.textContent = '(' + latencyMs.toFixed(0) + 'ms)';
 
       const headerRow = el.querySelector('.tool-row');
       if (!headerRow) return;
+      // Delivered, with a warning (#108): the success state stays, and one
+      // line says what happened to the run afterwards. The full result,
+      // `output` included, is still one click away in the body below.
+      if (outcome.warning) {
+        el.classList.add('tool-warn');
+        headerRow.after(
+          mk('div', 'tool-warning', '⚠ run failed after returning: ' + outcome.warning)
+        );
+      }
       const payload = errMsg || resultJSON;
       if (!payload) return;
 
@@ -1046,25 +1293,52 @@ window.MastTerminal = (function () {
     // running, which is exactly how a hold banner ends up sitting over
     // another four minutes of turn (core-agent#896).
     //
-    // #70 asked for a third line — how many background subagents are
-    // still going — and it is not here, because there is nowhere
-    // truthful to read it from yet. The live roster (GET .../agents)
-    // carries no status, and the one number we do get, interrupt's
-    // `running_subagents`, only arrives on a Stop, which does not hold.
-    // #94 is where subagent status becomes honest (v1.12.0 #897); the
-    // line belongs with it rather than as a zero that is always a zero.
-    function describeHold(p, inFlight) {
+    // And the third, which #70 asked for and v0.5/v0.6 left out on the
+    // false belief that the live roster carried no status (#106, #136):
+    // how many background subagents are still going. A hold stops the
+    // parent's loop, not its subagents (neither does a Stop; that's
+    // /subagents stop), and that is the difference between "safe to walk
+    // away" and "wait". From the roster the status chain already reads,
+    // so it costs nothing. Said only when there are some, and not at all
+    // while the roster is unknown — a "0" from a backend we never heard
+    // from would be a guess.
+    function describeHold(p, inFlight, subs) {
       const bits = [];
       if (p.interrupted && inFlight) bits.push('The turn it interrupted is still unwinding.');
       else if (p.interrupted) bits.push('The turn it interrupted was cancelled.');
       else if (inFlight) bits.push('A turn is still running behind the gate.');
       else bits.push('Nothing was in flight.');
       bits.push('No new turn starts until this is released.');
+      const busy = describeHoldSubagents(subs);
+      if (busy) bits.push(busy);
       if (p.since) {
         const t = new Date(p.since);
         if (!isNaN(t.getTime())) bits.push('Held since ' + t.toLocaleTimeString('en-GB') + '.');
       }
       return bits.join(' ');
+    }
+
+    // "2 subagents still running", "1 subagent scheduled to wake", or
+    // both, then what a hold does and doesn't do about them.
+    function describeHoldSubagents(subs) {
+      if (!subs || (!subs.running && !subs.scheduled)) return '';
+      const n = (k, one, many) => k + ' ' + (k === 1 ? one : many);
+      const parts = [];
+      if (subs.running) parts.push(n(subs.running, 'subagent', 'subagents') + ' still running');
+      if (subs.scheduled) {
+        parts.push(
+          subs.running
+            ? subs.scheduled + ' scheduled to wake'
+            : n(subs.scheduled, 'subagent', 'subagents') + ' scheduled to wake'
+        );
+      }
+      const them = subs.running + subs.scheduled === 1 ? 'it' : 'them';
+      return (
+        parts.join(' and ').replace(/^./, (c) => c.toUpperCase()) +
+        ': the hold does not stop ' +
+        them +
+        ' (/subagents stop does).'
+      );
     }
 
     function renderHold() {
@@ -1082,14 +1356,492 @@ window.MastTerminal = (function () {
       root.classList.toggle('term-held', p.paused);
       input.placeholder = p.paused
         ? 'type a correction to steer, or /continue…'
-        : 'ask, instruct, or /command…';
+        : isHalted()
+          ? 'halted — messages queue until the guardrail is reset…'
+          : 'ask, instruct, or /command…';
       if (!p.paused) return;
       holdWhy.textContent = p.reason ? 'HELD — ' + p.reason : 'HELD';
-      holdDetail.textContent = describeHold(p, s.status.turnInFlight);
+      holdDetail.textContent = describeHold(
+        p,
+        s.status.turnInFlight,
+        s.agents ? agentCounts() : null
+      );
       const controls = available({ feature: 'pause' });
       contBtn.hidden = !controls;
       abandonBtn.hidden = !controls;
       holdHint.textContent = controls ? '…or type a correction to steer' : HOLD_NO_CONTROLS;
+    }
+
+    // ── The guardrail halt (v0.6 #111) ──────────────────────────────
+    //
+    // Three facts from three places, kept apart because collapsing any two
+    // is a bug the spec names:
+    //
+    //   the trip      `guardrail-trip` (1.13.0): what tripped and why, in
+    //                 the producer's words. An announcement, not a state.
+    //   the halt      GET /guardrails `halted`: whether turns are refused
+    //                 NOW. The only authority (core-agent#1049).
+    //   the cancel    the `canceled` a cut turn ends with. It says nothing
+    //                 the trip didn't, so a trip with halted_turn:true
+    //                 absorbs the next one (spec §2.10).
+
+    // Read only where the read can mean something: the flag says the
+    // backend has guardrails, and before 1.13.0 a trip reported itself as
+    // a turn-error, which the old cost_ceiling path still renders.
+    function guardrailsPolled() {
+      return (
+        available({ feature: 'guardrails' }) &&
+        typeof client.getGuardrails === 'function' &&
+        typeof client.protocolAtLeast === 'function' &&
+        client.protocolAtLeast('1.13.0')
+      );
+    }
+
+    function isHalted() {
+      const g = sess().guardrails;
+      return !!(g && g.halted === true);
+    }
+
+    // The tripped guardrails, each with the reason the server stored —
+    // which names the reset, so it is shown verbatim.
+    function trippedGuardrails(g) {
+      const out = [];
+      if (!g) return out;
+      ['watchdog', 'cost_ceiling'].forEach((name) => {
+        const one = g[name];
+        if (one && one.tripped) out.push({ name, reason: one.reason || '' });
+      });
+      return out;
+    }
+
+    function renderHalt() {
+      const halted = isHalted();
+      haltBar.hidden = !halted;
+      root.classList.toggle('term-halted', halted);
+      renderHold(); // the placeholder belongs to both
+      if (!halted) return;
+      const tripped = trippedGuardrails(sess().guardrails);
+      haltWhy.textContent = tripped.length
+        ? 'HALTED — ' + tripped.map((t) => t.name).join(', ')
+        : 'HALTED';
+      const trip = sess().lastGuardrailTrip;
+      const reason = tripped.map((t) => t.reason).filter(Boolean)[0] || (trip && trip.reason) || '';
+      haltDetail.textContent = reason;
+      haltDetail.hidden = !reason;
+    }
+
+    // One read of GET /guardrails, folded into the store and the banner.
+    // A failed read is not news (the stream says what matters); it leaves
+    // the last answer standing.
+    //
+    // If it finds the session halted while a turn of OURS is still open,
+    // that turn is a prompt the server queued and will never run before a
+    // reset — the dead end. It is closed as queued. Unless a cut is
+    // pending (a trip with halted_turn:true armed the absorb): then the
+    // turn really was running, and the `canceled` on its way ends it.
+    let guardrailsPending = false;
+    function refreshGuardrails() {
+      if (ui.destroyed || !guardrailsPolled() || guardrailsPending) return Promise.resolve(null);
+      guardrailsPending = true;
+      return client.getGuardrails().then(
+        (g) => {
+          guardrailsPending = false;
+          if (ui.destroyed) return null;
+          session.applyGuardrails(g);
+          if (isHalted() && connection.isRunning() && !ui.absorbCancel) {
+            const open = connection.getActiveTurn();
+            if (open) open.finish(null, new TurnQueued());
+          }
+          renderHalt();
+          onChange(api, 'guardrails');
+          return g;
+        },
+        () => {
+          guardrailsPending = false;
+          return null;
+        }
+      );
+    }
+
+    // ── The live subagent roster (v0.7 #138) ─────────────────────────
+    //
+    // GET /sessions/{sid}/agents, read on the status chain beside
+    // /guardrails rather than at core-tui's 1 Hz: a room holds a panel
+    // per session, most with nothing running (plan OQ 1). An active
+    // subagent makes the chain run at its live rate, so a start or a
+    // finish shows within ~3 s. A 404 — a backend with no reporter
+    // behind the route — stops asking for the life of the panel; the
+    // roster just stays unknown.
+    let agentsUnsupported = false;
+    let agentsPending = false;
+    function rosterPolled() {
+      return !agentsUnsupported && typeof client.listAgents === 'function';
+    }
+
+    // Active is running or paused (core-tui counts paused too). Anything
+    // else is finished, with whatever word the server used.
+    function agentActive(row) {
+      return !!row && (row.status === 'running' || row.status === 'paused');
+    }
+
+    function activeAgents() {
+      return (sess().agents || []).filter(agentActive);
+    }
+
+    function refreshAgents() {
+      if (ui.destroyed || !rosterPolled() || agentsPending) return Promise.resolve(null);
+      agentsPending = true;
+      return client.listAgents().then(
+        (rows) => {
+          agentsPending = false;
+          if (ui.destroyed) return null;
+          session.applyAgents(rows);
+          observeAgents(sess().agents || [], Date.now());
+          renderAgents();
+          renderHold(); // its subagent count (#106)
+          onChange(api, 'agents');
+          // The chain armed itself before this answer landed, on the
+          // roster before it; re-arm on this one, so a subagent starting
+          // or finishing changes the rate on this tick and not the next.
+          scheduleStatusPoll();
+          return rows;
+        },
+        (e) => {
+          agentsPending = false;
+          if (e && e.status === 404) agentsUnsupported = true;
+          // Anything else is not news, as with the other polls.
+          return null;
+        }
+      );
+    }
+
+    // ── The running-subagents bar (v0.7 #139) ───────────────────────
+    //
+    // A port of core-tui's tui/tasks_bar.go, which settled the hard
+    // choices first:
+    //
+    //   - One row per ACTIVE subagent (running or paused), in start
+    //     order: a glyph, the name, then how long it has been running —
+    //     or, asleep on a scheduled wake (1.20.0 next_wake_at), a
+    //     countdown to the wake, which reads "waking" once it is past
+    //     due, because the roster is a poll and a frozen 0s would draw
+    //     stale data as fact. Then the first line of its last report, or
+    //     of its wake_detail while it sleeps.
+    //   - A subagent the bar WATCHED running keeps its row for five
+    //     seconds after it finishes, showing how it ended. Only watched
+    //     ones: a roster read on attach can carry any number of
+    //     long-finished entries, and flashing them all up would announce
+    //     history as news. One that vanishes from the roster mid-run is
+    //     dropped, not lingered — the roster said nothing about how it
+    //     ended, and a "done" the bar made up would be a claim nobody made.
+    //   - At most three rows (one in a parked spatial panel, plan OQ 2).
+    //     When they don't fit, the last row says how many more and points
+    //     at /subagents, so the bar never passes for the whole roster.
+    //
+    // The columns tick every second between polls, as core-tui's do
+    // between snapshots; the ticker runs only while there are rows.
+    const AGENTS_LINGER_MS = 5000;
+    const AGENTS_MAX_ROWS = 3;
+    const agentsView = {
+      active: [], // in-flight rows from the latest read, in start order
+      running: new Set(), // names active on the previous read
+      finished: [], // lingering { row, at }, oldest first
+      compact: false,
+      timer: 0,
+    };
+
+    // Asleep until a scheduled wake. Only a running subagent counts: a
+    // paused one shows as paused whatever it had scheduled, because the
+    // gate is what the operator has to act on.
+    const ZERO_TIME_RE = /^0001-01-01T00:00:00(\.0+)?Z$/;
+    function nonZeroTimestamp(v) {
+      if (typeof v !== 'string') return '';
+      const s = v.trim();
+      return !s || ZERO_TIME_RE.test(s) ? '' : s;
+    }
+
+    function agentScheduled(row) {
+      return row.status === 'running' && !!nonZeroTimestamp(row.next_wake_at);
+    }
+
+    function observeAgents(rows, now) {
+      const running = new Set();
+      const active = [];
+      rows.forEach((row) => {
+        if (agentActive(row)) {
+          active.push(row);
+          running.add(row.name);
+        } else if (agentsView.running.has(row.name)) {
+          agentsView.finished.push({ row, at: now });
+        }
+      });
+      // Stable, so rows with no parseable started_at keep the server's order.
+      const t = (row) => {
+        const ms = Date.parse(row.started_at || '');
+        return isNaN(ms) ? Infinity : ms;
+      };
+      active.sort((a, b) => (t(a) === t(b) ? 0 : t(a) < t(b) ? -1 : 1));
+      agentsView.finished = agentsView.finished.filter(
+        (f) => now - f.at < AGENTS_LINGER_MS && !running.has(f.row.name)
+      );
+      agentsView.active = active;
+      agentsView.running = running;
+    }
+
+    // Working, and asleep until a wake. Paused ones are on the bar but
+    // are neither. Read off the store rather than agentsView, because a
+    // store subscriber (the status bar) asks before observeAgents runs.
+    function agentCounts() {
+      let running = 0;
+      let scheduled = 0;
+      activeAgents().forEach((row) => {
+        if (agentScheduled(row)) scheduled += 1;
+        else if (row.status === 'running') running += 1;
+      });
+      return { running, scheduled };
+    }
+
+    // core-tui's formatTurnElapsed: 42s, 3m07s, 1h05m.
+    function formatAgentElapsed(ms) {
+      const s = Math.max(0, Math.floor(ms / 1000));
+      if (s >= 3600) return Math.floor(s / 3600) + 'h' + pad2(Math.floor((s % 3600) / 60)) + 'm';
+      if (s >= 60) return Math.floor(s / 60) + 'm' + pad2(s % 60) + 's';
+      return s + 's';
+    }
+    function pad2(n) {
+      return (n < 10 ? '0' : '') + n;
+    }
+
+    // The first non-blank line of a report.
+    function reportHeadline(s) {
+      if (typeof s !== 'string') return '';
+      const lines = s.split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i].trim();
+        if (line) return line;
+      }
+      return '';
+    }
+
+    // Delegated click / keyboard inspection for the running-subagents bar
+    // (parity with core-tui v0.32.0 R-SUB-6). Delegated on agentsBar so the
+    // 1s tick can patch rows in place without dropping clicks or keyboard focus.
+    agentsBar.addEventListener('click', (e) => {
+      const target =
+        e.target && e.target.closest ? e.target.closest('.term-agent[data-agent-name]') : null;
+      if (target && target.dataset.agentName) subagentEvents([target.dataset.agentName]);
+    });
+    agentsBar.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      const target =
+        e.target && e.target.closest ? e.target.closest('.term-agent[data-agent-name]') : null;
+      if (!target || !target.dataset.agentName) return;
+      e.preventDefault();
+      subagentEvents([target.dataset.agentName]);
+    });
+
+    function patchAgentRow(el, row, active, now) {
+      el.dataset.status = row.status || '';
+      el.dataset.agentName = row.name || '';
+      let glyph;
+      let state = '';
+      let report = row.last_report;
+      if (active && agentScheduled(row)) {
+        el.dataset.scheduled = 'true';
+        glyph = '◷';
+        const until = Date.parse(row.next_wake_at) - now;
+        state = until >= 1000 ? 'wakes in ' + formatAgentElapsed(until) : 'waking';
+        // The reason it gave for sleeping is the best one-line account
+        // of what it is doing while it sleeps.
+        if (row.wake_detail) report = row.wake_detail;
+      } else {
+        delete el.dataset.scheduled;
+        if (row.status === 'paused') {
+          glyph = '‖';
+          state = 'paused';
+        } else if (active) {
+          glyph = '▶';
+          const started = Date.parse(row.started_at || '');
+          if (!isNaN(started)) state = formatAgentElapsed(now - started);
+        } else if (row.status === 'failed' || row.status === 'error') {
+          glyph = '✗';
+          state = row.status;
+        } else {
+          glyph = '✓';
+          state = row.status || 'finished';
+        }
+      }
+      const head = reportHeadline(report);
+      let glyphEl = el.querySelector('.term-agent-glyph');
+      let nameEl = el.querySelector('.term-agent-name');
+      let stateEl = el.querySelector('.term-agent-state');
+      let reportEl = el.querySelector('.term-agent-report');
+      if (!glyphEl) {
+        glyphEl = mk('span', 'term-agent-glyph', glyph);
+        el.appendChild(glyphEl);
+      } else {
+        glyphEl.textContent = glyph;
+      }
+      if (!nameEl) {
+        nameEl = mk('span', 'term-agent-name', row.name);
+        el.appendChild(nameEl);
+      } else {
+        nameEl.textContent = row.name;
+      }
+      if (state) {
+        if (!stateEl) {
+          stateEl = mk('span', 'term-agent-state', state);
+          if (reportEl) el.insertBefore(stateEl, reportEl);
+          else el.appendChild(stateEl);
+        } else {
+          stateEl.textContent = state;
+        }
+      } else if (stateEl) {
+        stateEl.remove();
+      }
+      if (head) {
+        if (!reportEl) {
+          reportEl = mk('span', 'term-agent-report', head);
+          el.appendChild(reportEl);
+        } else {
+          reportEl.textContent = head;
+        }
+      } else if (reportEl) {
+        reportEl.remove();
+      }
+      const trimmedReport = typeof report === 'string' ? report.trim() : '';
+      el.title = trimmedReport || 'Click to inspect turn log';
+      return el;
+    }
+
+    function agentRowEl(row, active, now) {
+      const el = mk('div', 'term-agent');
+      el.setAttribute('role', 'button');
+      el.tabIndex = 0;
+      return patchAgentRow(el, row, active, now);
+    }
+
+    function subagentsLabel(c) {
+      const parts = [];
+      if (c.running === 1) parts.push('1 subagent running');
+      else if (c.running > 1) parts.push(c.running + ' subagents running');
+      if (c.scheduled > 0) {
+        parts.push(
+          c.running === 0
+            ? c.scheduled + (c.scheduled === 1 ? ' subagent' : ' subagents') + ' scheduled'
+            : c.scheduled + ' scheduled'
+        );
+      }
+      return parts.join(' · ');
+    }
+
+    function renderAgents() {
+      const now = Date.now();
+      agentsView.finished = agentsView.finished.filter((f) => now - f.at < AGENTS_LINGER_MS);
+      const all = agentsView.active
+        .map((row) => ({ row, active: true }))
+        .concat(agentsView.finished.map((f) => ({ row: f.row, active: false })));
+      const maxRows = agentsView.compact ? 1 : AGENTS_MAX_ROWS;
+      const shown = all.length > maxRows ? maxRows - 1 : all.length;
+      const existing = new Map();
+      agentsBar.querySelectorAll('.term-agent[data-agent-name]').forEach((el) => {
+        existing.set(el.dataset.agentName, el);
+      });
+      const moreExisting = agentsBar.querySelector('.term-agent-more');
+      const desired = [];
+      for (let i = 0; i < shown; i++) {
+        const key = all[i].row.name || '';
+        const reused = key ? existing.get(key) : null;
+        if (reused) {
+          existing.delete(key);
+          desired.push(patchAgentRow(reused, all[i].row, all[i].active, now));
+        } else {
+          desired.push(agentRowEl(all[i].row, all[i].active, now));
+        }
+      }
+      if (shown < all.length) {
+        const more =
+          shown === 0 ? all.length + ' subagents' : '+ ' + (all.length - shown) + ' more';
+        const moreText = more + ' · /subagents';
+        if (moreExisting) {
+          moreExisting.textContent = moreText;
+          desired.push(moreExisting);
+        } else {
+          desired.push(mk('div', 'term-agent term-agent-more', moreText));
+        }
+      } else if (moreExisting) {
+        moreExisting.remove();
+      }
+      existing.forEach((el) => el.remove());
+      for (let i = 0; i < desired.length; i++) {
+        if (agentsBar.children[i] !== desired[i]) {
+          agentsBar.insertBefore(desired[i], agentsBar.children[i] || null);
+        }
+      }
+      agentsBar.hidden = all.length === 0;
+
+      const label = subagentsLabel(agentCounts());
+      sAgents.textContent = label;
+      sAgents.hidden = !label;
+
+      if (all.length && !agentsView.timer && !ui.destroyed) {
+        agentsView.timer = setInterval(renderAgents, 1000);
+      } else if (!all.length && agentsView.timer) {
+        clearInterval(agentsView.timer);
+        agentsView.timer = 0;
+      }
+    }
+
+    // The trip, as its own block: which guardrail, and the producer's
+    // reason under it, verbatim. No advice of ours appended (spec §2.10) —
+    // the reason already names the reset, and an affordance invented here
+    // would be one release from naming a command the daemon no longer has.
+    function addGuardrailTrip(d) {
+      const div = mk('div', 'message system guardrail-trip');
+      div.dataset.ts = stamp();
+      const head = mk(
+        'div',
+        'guardrail-trip-head',
+        '⚠ guardrail tripped · ' +
+          (d.guardrail || 'unknown') +
+          (d.halted_turn === true ? ' · the turn was cut' : '')
+      );
+      div.appendChild(head);
+      if (d.reason) div.appendChild(mk('div', 'guardrail-trip-reason', d.reason));
+      place(div);
+      scroll();
+      return div;
+    }
+
+    // A non-terminal watchdog alert (v1.21.0, core-agent#713): early
+    // spend-without-progress or near-duplicate-tool-call warning before
+    // any halt or ceiling.
+    function addWatchdogAlert(d) {
+      const div = mk('div', 'message system watchdog-alert');
+      div.dataset.ts = stamp();
+      const sev = typeof d.severity === 'string' && d.severity ? d.severity : 'warn';
+      div.dataset.severity = sev;
+      const scope = typeof d.scope === 'string' && d.scope ? ' (' + d.scope + ')' : '';
+      const head = mk(
+        'div',
+        'watchdog-alert-head',
+        '⚠ watchdog alert · ' + (d.signal || 'unknown') + ' · ' + sev + scope
+      );
+      div.appendChild(head);
+      if (d.reason) div.appendChild(mk('div', 'watchdog-alert-reason', d.reason));
+      place(div);
+      scroll();
+      return div;
+    }
+
+    // End any in-flight operator/observer turn when a hold is abandoned
+    // (parity with core-tui#379): the backend drops the held work and
+    // emits no turn-complete / turn-error, so leaving activeTurn open
+    // would wedge the thinking indicator and elapsed timer.
+    function endAbandonedTurn() {
+      flushTurnClose();
+      const open = connection.getActiveTurn();
+      if (open && !open.done) open.finish(null, new TurnCanceled(true, ''));
     }
 
     function narrateHold(p) {
@@ -1142,7 +1894,10 @@ window.MastTerminal = (function () {
       statusTimer = 0;
       if (ui.destroyed || !pollsStatus() || connection.getState() !== 'connected') return;
       const s = sess();
-      const live = s.pause.paused || serverRunning(s);
+      // Halted counts as live: the reset is usually somebody else's,
+      // and the banner should come down within seconds of it. So does
+      // a running subagent, whose finish nothing else announces.
+      const live = s.pause.paused || serverRunning(s) || isHalted() || activeAgents().length > 0;
       statusTimer = setTimeout(refreshStatus, live ? STATUS_POLL_LIVE_MS : STATUS_POLL_MS);
     }
 
@@ -1174,6 +1929,11 @@ window.MastTerminal = (function () {
           statusPending = false;
           if (ui.destroyed) return null;
           session.applyStatusSnapshot(st);
+          // Same chain, second read: whether the session is halted lives
+          // on GET /guardrails and nowhere else (v0.6 #111). Third: the
+          // live subagent roster (v0.7 #138).
+          refreshGuardrails();
+          refreshAgents();
           renderHold();
           renderRunning();
           onChange(api, 'status');
@@ -1226,6 +1986,10 @@ window.MastTerminal = (function () {
           // a backend that answers the route but is slow with the
           // frame; the frame that follows says the same thing.
           if (r.resumed !== false) session.applyPauseEvent({ state: 'resumed', mode: m });
+          if (m === 'abandon') {
+            ui.expectAbandonEchoAt = performance.now();
+            endAbandonedTurn();
+          }
           renderHold();
         }
         return r;
@@ -1476,6 +2240,17 @@ window.MastTerminal = (function () {
     function renderHistoryTurn(turn) {
       const el = mk('div', 'history-turn');
       let streaming = null;
+      let historyAbsorb = false;
+      // In the event log a per-turn trip's row lands at the turn's
+      // cleanup, AFTER the turn-error row its cut produced. So history can
+      // hold the cancel before its trip, and a rule that only looks back
+      // would draw the contentless cancel anyway. The cancel row names the
+      // guardrail (cut_by), so pair on that, in either order.
+      const cutBy = new Set(
+        turn.events
+          .filter((e) => e.type === 'guardrail-trip' && e.data && e.data.halted_turn === true)
+          .map((e) => e.data.guardrail)
+      );
       const pendingToolEls = [];
       let searchEl = null;
       let sourcesEl = null;
@@ -1536,6 +2311,27 @@ window.MastTerminal = (function () {
               );
               return;
             }
+            // 1.19.0's durable rows (v0.6 #114): a session replayed after
+            // a failure shows the failure, not a turn that just stops. The
+            // absorb works here as it does live, off the row's own
+            // halted_turn: a cut's cancel says nothing its trip didn't.
+            case 'guardrail-trip': {
+              streaming = null;
+              addGuardrailTrip(d);
+              historyAbsorb = d.halted_turn === true;
+              return;
+            }
+            case 'turn-error': {
+              streaming = null;
+              const absorbed =
+                d.kind === 'canceled' && (historyAbsorb || (d.cut_by && cutBy.has(d.cut_by)));
+              historyAbsorb = false;
+              if (absorbed) return;
+              if (d.kind === 'canceled') addSystemMessage(canceledLine(d.cut_by));
+              else
+                addSystemMessage('Turn error: ' + (d.kind || 'error') + ': ' + (d.message || ''));
+              return;
+            }
             default:
               return;
           }
@@ -1552,6 +2348,32 @@ window.MastTerminal = (function () {
       // connect()/selectSession() and tags emitted events with the gen
       // at emit time, so stragglers from a prior stream drop here.
       if (client && typeof ev.gen === 'number' && ev.gen !== client.sessionGen) return;
+
+      // Durable failure rows (1.19.0, v0.6 #114). Replayed, a row is
+      // history and is drawn there — typed frames are never replayed, so
+      // history can't hold both. Live, a row and its typed frame are one
+      // failure, and they pair on event_id from 1.19.0: render whichever
+      // arrives first, drop the other (a trip's frame leads its row; a
+      // turn error's row leads its frame). Before 1.19.0 the halt row is
+      // broadcast live too, with nothing to pair it on, so a live row is
+      // read only where the pairing exists.
+      if (ev.type === 'guardrail-trip' || ev.type === 'turn-error') {
+        if (ev.row && ev.replay) {
+          bufferReplay(ev);
+          return;
+        }
+        if (
+          ev.row &&
+          !(typeof client.protocolAtLeast === 'function' && client.protocolAtLeast('1.19.0'))
+        ) {
+          return;
+        }
+        const id = ev.data && ev.data.event_id;
+        if (id) {
+          if (seenFailures.has(id)) return;
+          seenFailures.add(id);
+        }
+      }
 
       switch (ev.type) {
         case 'capabilities':
@@ -1653,6 +2475,17 @@ window.MastTerminal = (function () {
           // its command reports that itself (see "The hold").
           const ours = ui.holdRequest === (p.paused ? 'pause' : 'resume');
           if (p.paused !== was && !ours) narrateHold(p);
+          if (ev.data && ev.data.state === 'resumed' && ev.data.mode === 'abandon') {
+            const echoAt = ui.expectAbandonEchoAt || 0;
+            if (echoAt && performance.now() - echoAt < 3000) {
+              ui.expectAbandonEchoAt = 0;
+              const open = connection.getActiveTurn();
+              if (open && open.startedAt <= echoAt) endAbandonedTurn();
+            } else {
+              ui.expectAbandonEchoAt = 0;
+              endAbandonedTurn();
+            }
+          }
           renderHold();
           // Freshly held: go and find out whether the turn it
           // interrupted is still running. That bool exists on one
@@ -1668,6 +2501,39 @@ window.MastTerminal = (function () {
         case 'wake':
           session.recordWake((ev.data || {}).at);
           return;
+
+        // v1.13.0 §2.10. Stored here and drawn nowhere yet: rendering the
+        // trip, absorbing the cancel it causes and reading `halted` from
+        // GET /guardrails are v0.6 PR 1 (#111). Until then a current
+        // daemon's halt is as invisible as it was in v0.5.0, which is
+        // the point of landing the wire first and the UI second.
+        case 'guardrail-trip': {
+          const d = ev.data || {};
+          session.recordGuardrailTrip(d);
+          drawHistory();
+          addGuardrailTrip(d);
+          // One-shot, read off the wire and never inferred from absence:
+          // only a trip that says it cut a turn licenses swallowing the
+          // cancel that follows.
+          if (d.halted_turn === true) ui.absorbCancel = true;
+          refreshGuardrails();
+          onChange(api, 'guardrail');
+          return;
+        }
+
+        // v1.21.0 (core-agent#713). Non-terminal advisory/critical watchdog
+        // alert (e.g. spend-without-progress, near-duplicate-tool-call).
+        // A cleared alert was superseded by assistant text before drain.
+        case 'watchdog-alert': {
+          const d = ev.data || {};
+          session.recordWatchdogAlert(d);
+          if (d.cleared !== true) {
+            drawHistory();
+            addWatchdogAlert(d);
+          }
+          onChange(api, 'watchdog-alert');
+          return;
+        }
 
         case 'usage-update': {
           const u = ev.data || {};
@@ -1711,6 +2577,10 @@ window.MastTerminal = (function () {
         case 'turn-complete': {
           const tc = ev.data || {};
           turnEnded();
+          // The turn boundary: an absorb a trip armed is the cut's, and the
+          // cut arrives inside the turn it cut. A trip at the boundary is
+          // halted_turn:false and never arms one (spec §2.10).
+          ui.absorbCancel = false;
           const open = connection.getActiveTurn();
           if (open) {
             // Measured to *now* rather than to close time — the grace
@@ -1742,9 +2612,15 @@ window.MastTerminal = (function () {
           // in words that do not read as something having gone wrong.
           // Who cancelled is not on the frame, by design, so neither
           // line guesses.
+          //
+          // The absorb a trip armed is spent on this frame WHATEVER its
+          // kind: a halt licenses swallowing the cancel it caused and
+          // nothing else, so a rate-limit that follows still says so.
+          const absorb = ui.absorbCancel;
+          ui.absorbCancel = false;
           if (te.kind === 'canceled') {
-            if (failing) failing.finish(null, new TurnCanceled());
-            else addSystemMessage(CANCELED_LINE);
+            if (failing) failing.finish(null, new TurnCanceled(absorb, te.cut_by));
+            else if (!absorb) addSystemMessage(canceledLine(te.cut_by));
             return;
           }
           const msg = `${te.kind || 'error'}: ${te.message || ''}${te.hint ? ' (' + te.hint + ')' : ''}`;
@@ -2027,7 +2903,20 @@ window.MastTerminal = (function () {
       try {
         out = await client.stopSubagent(name);
       } catch (e) {
-        addSystemMessage(describeError(e, `/subagents stop ${name} failed: `));
+        // 404 has exactly one meaning on this route (1.12.0, core-agent
+        // #897): this session never registered a subagent by that name.
+        // So it gets a sentence and the way to find the right name, not
+        // the method, path and status line — found on the first live
+        // walkthrough run, where that read as a fault rather than a
+        // typo. Any other failure keeps the full detail, because there
+        // the raw text is the only clue.
+        if (e && e.status === 404) {
+          addSystemMessage(
+            `No subagent named "${name}" on this session. /subagents lists the ones it has.`
+          );
+        } else {
+          addSystemMessage(describeError(e, `/subagents stop ${name} failed: `));
+        }
         return;
       }
       const honest =
@@ -2283,7 +3172,11 @@ window.MastTerminal = (function () {
     // the responder (an unauthenticated loopback listener, say). Only
     // the second is worth printing "unattributed" for; the first is a
     // backend that was never asked the question.
-    async function cmdPerms() {
+    async function cmdPerms(args) {
+      if (((args && args[0]) || '').toLowerCase() === 'mode') {
+        await cmdPermsMode((args || []).slice(1));
+        return;
+      }
       let info;
       try {
         info = await client.getPerms();
@@ -2294,6 +3187,89 @@ window.MastTerminal = (function () {
       const attribution =
         typeof client.protocolAtLeast === 'function' && client.protocolAtLeast('1.10.0');
       addSystemMessageHTML(window.SlashRender.renderPerms(info, { attribution: attribution }));
+    }
+
+    // /perms mode [<mode>] — show or switch this session's permission
+    // mode (v1.16.0, core-agent#1168; `auto` from v1.18.0). A command in
+    // the palette rather than a chip, for the reason /share is: the route
+    // is SessionAdmin-gated and refuses with 404, so only a panel, which
+    // knows the negotiated version, can read that 404 as "not yours".
+    //
+    // It offers exactly what GET /perms `settable_modes` lists (v1.18.0),
+    // so it never offers a mode it would be refused; before 1.18.0 there
+    // is no such list and the four 1.16.0 modes stand in. And it says the
+    // two things upstream documents that a person would otherwise assume
+    // wrong: no frame announces the change, so other tabs keep the old
+    // mode until they re-read; and a change made mid-turn lands when that
+    // turn ends.
+    const PRE_118_MODES = ['ask', 'acceptEdits', 'plan', 'yolo'];
+    async function cmdPermsMode(args) {
+      const can =
+        typeof client.setPermMode === 'function' &&
+        typeof client.protocolAtLeast === 'function' &&
+        client.protocolAtLeast('1.16.0');
+      if (!can) {
+        addSystemMessage(
+          'This backend cannot change the permission mode from here (v1.16.0 and up can). Change it where the session runs.'
+        );
+        return;
+      }
+      let info;
+      try {
+        info = (await client.getPerms()) || {};
+      } catch (e) {
+        addSystemMessage(describeError(e, '/perms mode failed: '));
+        return;
+      }
+      const settable =
+        Array.isArray(info.settable_modes) && info.settable_modes.length
+          ? info.settable_modes
+          : PRE_118_MODES;
+      const want = args[0];
+      if (!want) {
+        addSystemMessage(
+          'Permission mode: ' +
+            (info.mode || 'unknown') +
+            '. This session can be set to: ' +
+            settable.join(', ') +
+            '. /perms mode <mode> to change it.'
+        );
+        return;
+      }
+      if (!settable.includes(want)) {
+        addSystemMessage(
+          '"' +
+            want +
+            '" is not a mode this session can be set to. It can be: ' +
+            settable.join(', ') +
+            '.'
+        );
+        return;
+      }
+      try {
+        const r = (await client.setPermMode(want)) || {};
+        const now = r.mode || want;
+        if (r.previous && r.previous === now) {
+          addSystemMessage('Permission mode is already ' + now + '.');
+          return;
+        }
+        addSystemMessage(
+          'Permission mode: ' +
+            now +
+            (r.previous ? ' (was ' + r.previous + ')' : '') +
+            '. Other tabs and clients keep showing the old mode until they re-read /perms, and a change made mid-turn takes effect when the turn ends.'
+        );
+      } catch (e) {
+        if (e && e.status === 404) {
+          addSystemMessage(
+            "Not changed: only this session's owner, or a daemon admin, can change its permission mode."
+          );
+        } else if (e && e.status === 501) {
+          addSystemMessage('Not changed: this session has no permission gate.');
+        } else {
+          addSystemMessage(describeError(e, '/perms mode failed: '));
+        }
+      }
     }
 
     // /sessions — what else is on this backend. Read-only on purpose:
@@ -2545,15 +3521,46 @@ window.MastTerminal = (function () {
       addSystemMessage(lines.join('\n'));
     }
 
-    // /guardrails [reset [watchdog|cost_ceiling|all] [budget]]
+    function parseBudgetToken(tok) {
+      if (typeof tok !== 'string') return NaN;
+      const clean = tok.startsWith('+') ? tok.slice(1) : tok;
+      if (!clean) return NaN;
+      const n = Number(clean);
+      return Number.isFinite(n) && n > 0 ? n : NaN;
+    }
+
+    // /guardrails [reset [watchdog|cost_ceiling|all] [+budget]]
     // — the watchdog and cost-ceiling trip state, and the operator
-    // reset for them (core-agent#670/#671). Gated on features.
+    // reset for them (core-agent#670/#671/#1275). Gated on features.
     // guardrails, which is the one flag in this table that a real
     // backend actually turns off.
     async function cmdGuardrails(args) {
       if ((args[0] || '').toLowerCase() === 'reset') {
-        const guardrail = args[1] || undefined;
-        const budget = args[2] !== undefined ? Number(args[2]) : undefined;
+        let guardrail = args[1] || undefined;
+        let budget = NaN;
+        if (args[2] !== undefined) {
+          budget = parseBudgetToken(args[2]);
+          if (!Number.isFinite(budget)) {
+            addSystemMessage(
+              `Invalid budget "${args[2]}" — pass a positive USD amount (e.g. /guardrails reset cost_ceiling +5).`
+            );
+            return;
+          }
+        } else if (args[1] !== undefined) {
+          const looksNumeric =
+            /^[+-]?\d/.test(args[1]) || args[1].startsWith('+') || args[1].startsWith('-');
+          if (looksNumeric) {
+            const directBudget = parseBudgetToken(args[1]);
+            if (!Number.isFinite(directBudget)) {
+              addSystemMessage(
+                `Invalid budget "${args[1]}" — pass a positive USD amount (e.g. /guardrails reset +5).`
+              );
+              return;
+            }
+            guardrail = undefined;
+            budget = directBudget;
+          }
+        }
         try {
           const r = await client.resetGuardrails({
             guardrail,
@@ -2563,10 +3570,18 @@ window.MastTerminal = (function () {
             // A tripped ceiling freezes the input; clearing the flag is
             // what makes the reset mean anything from in here.
             session.setCostCeilingHit(false);
-            addSystemMessage(
-              'Guardrails reset: ' +
-                (r.reset && r.reset.length ? r.reset.join(', ') : '(nothing tripped)')
-            );
+            if (r.guardrails) session.applyGuardrails(r.guardrails);
+            // And the banner: a reset is the way out of a halt, and the
+            // server's answer is the only thing allowed to take it down.
+            refreshGuardrails();
+            if (r.message) {
+              addSystemMessage(r.message);
+            } else {
+              addSystemMessage(
+                'Guardrails reset: ' +
+                  (r.reset && r.reset.length ? r.reset.join(', ') : '(nothing tripped)')
+              );
+            }
           } else {
             // 409, not a failure: the reset would re-trip immediately.
             addSystemMessage(
@@ -2846,6 +3861,9 @@ window.MastTerminal = (function () {
       },
       {
         name: 'subagents',
+        // Do NOT alias singular 'subagent': core-agent advertises /subagent as a
+        // server-side slash command (POST /slash/subagent) for spawning specialists.
+        aliases: ['sub'],
         usage: '/subagents [events <name> | stop <name>]',
         help: 'Configured subagents; `events` to drill in, `stop` to halt one',
         run: cmdSubagents,
@@ -2853,8 +3871,8 @@ window.MastTerminal = (function () {
       {
         name: 'perms',
         aliases: ['permissions'],
-        usage: '/perms',
-        help: 'Permission mode, patterns, and who approved what',
+        usage: '/perms [mode [<mode>]]',
+        help: 'Permission mode, patterns, and who approved what; `mode` to see or change it',
         run: cmdPerms,
       },
       {
@@ -2878,6 +3896,11 @@ window.MastTerminal = (function () {
       },
       {
         name: 'guardrails',
+        // core-agent's trip reasons say "Clear it with /guardrail reset
+        // watchdog" — core-tui's spelling. We render that text verbatim,
+        // so this answers to it rather than to an argument about whose
+        // spelling wins (v0.6 plan §2).
+        aliases: ['guardrail'],
         usage: '/guardrails [reset ...]',
         help: 'Watchdog and cost-ceiling state; `reset` to clear a trip',
         feature: 'guardrails',
@@ -3109,6 +4132,30 @@ window.MastTerminal = (function () {
       }
       if (connection.isRunning()) return null;
 
+      // A halted session takes the message into its inbox and runs nothing
+      // until a reset (core-agent#1040), and nothing on the stream will
+      // ever end a turn waiting on it. So: send it, say it is queued, and
+      // do NOT arm the running state — no disabled SEND, no STOP, no
+      // timer. That was the dead end v0.6 #111 exists for.
+      if (isHalted()) {
+        flushTurnClose();
+        drawHistory();
+        ui.lastUserPrompt = trimmed;
+        addMessage('user', trimmed);
+        try {
+          await client.inject(trimmed);
+        } catch (e) {
+          addSystemMessage(describeError(e));
+          return { ok: false, error: describeError(e) };
+        }
+        addSystemMessage(QUEUED_LINE);
+        return { ok: false, queued: true, error: 'queued — the session is halted' };
+      }
+      // A new turn of ours starts here, and an absorb a trip armed for
+      // the last one must not reach into it: left armed, it would eat
+      // this operator's own STOP — the one cancel that must always show.
+      ui.absorbCancel = false;
+
       // A turn still inside its grace window (an observer one — an
       // operator turn holds the running flag until it closes) gets its footer
       // now, above this prompt rather than under it. Replayed history
@@ -3184,8 +4231,14 @@ window.MastTerminal = (function () {
         // rather than watching one. Deliberately not rethrown: every
         // other call site is a keypress with nobody to catch it.
         if (e instanceof TurnCanceled) {
-          addSystemMessage(CANCELED_LINE);
+          if (!e.absorbed) addSystemMessage(canceledLine(e.cutBy));
           return { ok: false, canceled: true, error: 'turn canceled' };
+        }
+        // Sent before the panel knew the session was halted; the halt
+        // read that followed closed it (refreshGuardrails).
+        if (e instanceof TurnQueued) {
+          addSystemMessage(QUEUED_LINE);
+          return { ok: false, queued: true, error: 'queued — the session is halted' };
         }
         addSystemMessage(describeError(e));
         return { ok: false, error: describeError(e) };
@@ -3222,16 +4275,155 @@ window.MastTerminal = (function () {
       }
     }
 
+    // ── Inline / autocomplete (v0.7 #43) ────────────────────────────
+    //
+    // While the prompt is a bare `/word` (no space yet: past the name
+    // it's arguments, and a list in the way of those is noise), a list
+    // of the commands that match sits over the prompt. Its rows are
+    // api.commands, the same gated table the palette (Ctrl/Cmd+P) reads,
+    // so it can't offer a command this terminal would refuse.
+    //
+    // Nothing is selected until Up or Down says so. That keeps Enter
+    // meaning "send" for anyone who typed the whole command, which is
+    // everyone who already knows it; Enter accepts only a row you moved
+    // to. Tab accepts the selected row, or the first. Esc closes the list
+    // and does nothing else (the next Esc is the shell's again). An
+    // accepted row is put in the prompt with a trailing space, not run,
+    // the way the palette does it: most commands take arguments.
+    const SUGGEST_MAX = 8;
+    const suggestState = { rows: [], sel: -1, dismissedFor: null };
+
+    // Prefix matches first, then substring, then the palette's
+    // subsequence match, each in table order.
+    function rankCommands(q) {
+      const seen = new Set();
+      const prefix = [];
+      const sub = [];
+      const fuzzy = [];
+      api.commands.forEach((c) => {
+        if (seen.has(c.name)) return;
+        seen.add(c.name);
+        const n = c.name.toLowerCase();
+        if (n.startsWith(q)) prefix.push(c);
+        else if (n.includes(q)) sub.push(c);
+        else if (subsequence(n, q)) fuzzy.push(c);
+      });
+      return prefix.concat(sub, fuzzy).slice(0, SUGGEST_MAX);
+    }
+    function subsequence(s, q) {
+      let i = 0;
+      for (let j = 0; j < s.length && i < q.length; j++) if (s[j] === q[i]) i += 1;
+      return i === q.length;
+    }
+
+    function closeSuggest() {
+      suggestState.rows = [];
+      suggestState.sel = -1;
+      suggest.hidden = true;
+      suggest.replaceChildren();
+      input.removeAttribute('aria-activedescendant');
+      input.setAttribute('aria-expanded', 'false');
+    }
+
+    function refreshSuggest() {
+      const v = input.value;
+      if (!/^\/\S*$/.test(v) || v === suggestState.dismissedFor) {
+        closeSuggest();
+        return;
+      }
+      suggestState.dismissedFor = null;
+      const rows = rankCommands(v.slice(1).toLowerCase());
+      if (!rows.length) {
+        closeSuggest();
+        return;
+      }
+      suggestState.rows = rows;
+      suggestState.sel = -1;
+      paintSuggest();
+    }
+
+    function paintSuggest() {
+      suggest.replaceChildren();
+      suggestState.rows.forEach((c, i) => {
+        const row = mk('div', 'term-suggest-item');
+        row.id = suggest.id + '-' + i;
+        row.setAttribute('role', 'option');
+        row.setAttribute('aria-selected', String(i === suggestState.sel));
+        row.appendChild(mk('span', 'term-suggest-cmd', '/' + c.name));
+        if (c.help) row.appendChild(mk('span', 'term-suggest-help', c.help));
+        if (c.usage) row.title = c.usage;
+        // mousedown, not click: a click would blur the prompt first,
+        // and the blur closes the list before the click lands.
+        row.addEventListener('mousedown', (e) => {
+          e.preventDefault();
+          acceptSuggest(i);
+        });
+        suggest.appendChild(row);
+      });
+      suggest.hidden = false;
+      input.setAttribute('aria-expanded', 'true');
+      if (suggestState.sel >= 0) {
+        input.setAttribute('aria-activedescendant', suggest.id + '-' + suggestState.sel);
+        const el = suggest.children[suggestState.sel];
+        if (el && el.scrollIntoView) el.scrollIntoView({ block: 'nearest' });
+      } else {
+        input.removeAttribute('aria-activedescendant');
+      }
+    }
+
+    function acceptSuggest(i) {
+      const c = suggestState.rows[i];
+      if (!c) return;
+      input.value = '/' + c.name + ' ';
+      closeSuggest();
+      syncInput();
+      input.selectionStart = input.selectionEnd = input.value.length;
+    }
+
+    // The list's share of the prompt's keys. True when it took the key.
+    function suggestKey(e) {
+      if (suggest.hidden || e.altKey || e.ctrlKey || e.metaKey) return false;
+      const n = suggestState.rows.length;
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        const step = e.key === 'ArrowDown' ? 1 : -1;
+        suggestState.sel =
+          suggestState.sel < 0 ? (step > 0 ? 0 : n - 1) : (suggestState.sel + step + n) % n;
+        paintSuggest();
+        return true;
+      }
+      if (e.key === 'Tab' && !e.shiftKey) {
+        acceptSuggest(suggestState.sel < 0 ? 0 : suggestState.sel);
+        return true;
+      }
+      if (e.key === 'Enter' && !e.shiftKey && suggestState.sel >= 0) {
+        acceptSuggest(suggestState.sel);
+        return true;
+      }
+      if (e.key === 'Escape') {
+        suggestState.dismissedFor = input.value;
+        closeSuggest();
+        return true;
+      }
+      return false;
+    }
+
     // ── Input wiring ─────────────────────────────────────────────────
 
     function syncInput() {
       shell.classList.toggle('has-text', input.value.length > 0);
       input.style.height = 'auto';
       input.style.height = Math.min(input.scrollHeight, 120) + 'px';
+      refreshSuggest();
     }
 
     input.addEventListener('input', syncInput);
+    input.addEventListener('blur', closeSuggest);
     input.addEventListener('keydown', (e) => {
+      if (suggestKey(e)) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
         const text = input.value;
@@ -3318,6 +4510,19 @@ window.MastTerminal = (function () {
           // (#70 OQ2).
           paused: s.pause.paused,
           pauseReason: s.pause.reason,
+          // Guardrail-halted, from GET /guardrails (v0.6 #111). Its own
+          // count in the status bar, beside held, for the same reason.
+          halted: isHalted(),
+          // The live subagent roster, or null until read (or on a backend
+          // whose /agents 404s). Rows verbatim; `agentsActive` is the
+          // running-or-paused ones, the only ones the bar draws.
+          agents: s.agents,
+          agentsActive: (s.agents || []).filter(agentActive).length,
+          // The status-bar count (#139), split the way core-tui splits
+          // it: "2 running" for two subagents asleep for ten minutes
+          // would be wrong. Paused ones are in neither.
+          subagentsRunning: agentCounts().running,
+          subagentsScheduled: agentCounts().scheduled,
           // The two halves of the pair, unfolded, for anything that
           // needs to tell them apart — the hold banner says "held, and
           // the turn it interrupted is still unwinding" and that
@@ -3421,6 +4626,14 @@ window.MastTerminal = (function () {
         scroll();
       },
 
+      // A parked spatial panel has room for one bar row, not three
+      // (v0.7 plan OQ 2). The count in the status row is what stays.
+      setCompact(on) {
+        agentsView.compact = !!on;
+        root.classList.toggle('term-compact', agentsView.compact);
+        renderAgents();
+      },
+
       destroy() {
         if (ui.destroyed) return;
         ui.destroyed = true;
@@ -3432,6 +4645,8 @@ window.MastTerminal = (function () {
         clearTimeout(replayView.timer);
         clearTimeout(statusTimer);
         statusTimer = 0;
+        clearInterval(agentsView.timer);
+        agentsView.timer = 0;
         stopElapsed();
         closePromptStream();
         try {
@@ -3451,5 +4666,7 @@ window.MastTerminal = (function () {
     return api;
   }
 
-  return { create: create };
+  // toolOutcome is pure and exported so its decision is testable
+  // without a stream (#108).
+  return { create: create, toolOutcome: toolOutcome };
 })();

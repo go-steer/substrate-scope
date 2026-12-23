@@ -422,12 +422,17 @@ window.AttachClient = (function () {
     // See core-agent pkg/attach/handlers_create_session.go.
     async createSession() {
       const res = await this._post('/sessions', {});
-      return {
+      const out = {
         id: res.sessionID || res.session_id || '',
         app: res.app || res.app_name || '',
         user: res.user || res.user_id || '',
         url: res.url || '',
       };
+      if (typeof res.max_inject_bytes === 'number' && res.max_inject_bytes > 0) {
+        this.maxInjectBytes = res.max_inject_bytes;
+        out.maxInjectBytes = res.max_inject_bytes;
+      }
+      return out;
     }
 
     // DELETE /sessions/{app}/{sid} — hard-deletes a session. 204 on
@@ -602,6 +607,16 @@ window.AttachClient = (function () {
         'pause',
         // v1.7.0 §2.9 — the agent's wake signal was raised.
         'wake',
+        // v1.13.0 §2.10 — a guardrail tripped. Non-terminal: the turn's
+        // real outcome follows it. Until 1.13.0 a trip rode out as a
+        // turn-error, so a client without this listener goes blind to
+        // halts against a current daemon (v0.6 plan §2).
+        'guardrail-trip',
+        // v1.21.0 (core-agent#713) — behavioral or progress-based
+        // watchdog alert (warn or critical), non-terminal. Surfaces
+        // early cost-rate and near-duplicate tool-call warnings before
+        // a session ceiling or halt.
+        'watchdog-alert',
       ];
       // Capture the generation at listener-registration time so events
       // arriving after a selectSession() bump are tagged with the OLD
@@ -1052,6 +1067,24 @@ window.AttachClient = (function () {
       return this._get('/sessions/' + encodeURIComponent(this.sessionId) + '/perms');
     }
 
+    // POST /sessions/{sid}/perms/mode (v1.16.0, core-agent#1168) —
+    // switch a running session's permission mode: ask | acceptEdits |
+    // plan | yolo, and auto from v1.18.0 for a session that can enter it.
+    // Answers { previous, mode }.
+    //
+    // SessionAdmin-gated, and a refused caller gets the same 404 as a
+    // session that doesn't exist, so a caller must gate on the
+    // negotiated version first — with that known, a 404 means "not
+    // yours". 400 for a mode the session won't take (GET /perms
+    // `settable_modes` lists the ones it will, from 1.18.0); 501 with no
+    // permission gate. No frame announces the change, and one made
+    // mid-turn lands when the turn ends.
+    async setPermMode(mode) {
+      return this._post('/sessions/' + encodeURIComponent(this.sessionId) + '/perms/mode', {
+        mode,
+      });
+    }
+
     // GET /sessions/{sid}/usage — cumulative-usage snapshot including
     // the same last_turn payload the usage-update SSE frame carries.
     // Used by the observer-mode footer-stamping path (v0.3.0 PR 3) to
@@ -1106,6 +1139,12 @@ window.AttachClient = (function () {
     // Will pause state arrive on the stream? Gate RENDERING on this.
     emitsPauseEvents() {
       return emitsEvent(this.capabilities, 'pause');
+    }
+
+    // Will non-terminal watchdog-alert frames (v1.21.0, core-agent#713)
+    // arrive on the stream?
+    emitsWatchdogAlerts() {
+      return emitsEvent(this.capabilities, 'watchdog-alert');
     }
 
     // Can this agent actually hold? Gate the pause/resume CONTROLS on
