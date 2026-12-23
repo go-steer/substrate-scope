@@ -734,7 +734,16 @@ window.SlashRender = (function () {
       header: `approved this session (${approvals.length})`,
       items: approvals.map((a) => {
         const tags = [a.decision].filter(Boolean);
-        if (o.attribution) tags.push(a.by ? 'by ' + a.by : 'unattributed');
+        // Three attributions, never collapsed: a verified person (`by`),
+        // the auto-mode approver model acting without one (v1.18.0
+        // `approver_model`, no `by` — `by` stays reserved for a human),
+        // or nobody the daemon could name.
+        if (o.attribution) {
+          if (a.by) tags.push('by ' + a.by);
+          else if (a.approver_model)
+            tags.push('allowed by the approver model, ' + a.approver_model);
+          else tags.push('unattributed');
+        }
         return {
           name: a.tool + (a.key ? ' ' + a.key : ''),
           tags,
@@ -814,14 +823,32 @@ window.SlashRender = (function () {
     const c = guard.cost_ceiling || {};
     const reason = (r) => (r ? ' (' + r + ')' : '');
     const usd = (n) => '$' + Number(n || 0).toFixed(2);
-    return (
-      'Guardrails:\n' +
-      `  Watchdog:      mode=${w.mode || 'off'} tripped=${!!w.tripped}${reason(w.reason)}\n` +
+    const lines = [
+      'Guardrails:',
+      `  Watchdog:      mode=${w.mode || 'off'} tripped=${!!w.tripped}${reason(w.reason)}`,
       `  Cost ceiling:  ${usd(c.session_cost_usd)} / ${usd(c.max_session_usd)} ` +
-      `tripped=${!!c.tripped}${reason(c.reason)}\n` +
-      `  Halted:        ${!!guard.halted}\n\n` +
-      'Usage: /guardrails reset [watchdog|cost_ceiling|all] [additional-budget-usd]'
-    );
+        `tripped=${!!c.tripped}${reason(c.reason)}`,
+    ];
+    if (Number(c.max_turn_usd) > 0) {
+      lines.push(`  Turn ceiling:  ${usd(c.max_turn_usd)}`);
+    }
+    if (Number(c.max_daily_usd) > 0) {
+      lines.push(`  Daily ceiling: ${usd(c.daily_cost_usd)} / ${usd(c.max_daily_usd)} rolling 24h`);
+    }
+    lines.push(`  Halted:        ${!!guard.halted}`);
+    if (c.tripped && c.would_retrip) {
+      lines.push('  Reset requires additional budget: /guardrails reset +<usd>');
+    } else if (
+      !c.tripped &&
+      Number(c.max_daily_usd) > 0 &&
+      Number(c.daily_cost_usd) >= Number(c.max_daily_usd)
+    ) {
+      lines.push(
+        '  Daily cap reached — turns are refused until spend ages out of the 24h window or you run /guardrails reset +<usd>'
+      );
+    }
+    lines.push('', 'Usage: /guardrails reset [watchdog|cost_ceiling|all] [additional-budget-usd]');
+    return lines.join('\n');
   }
 
   // One-line summary of a persisted subagent turn event (the same ADK
