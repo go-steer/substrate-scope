@@ -1,0 +1,111 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: mast-web-pin-check
+
+# Weekly + on-demand check that the vendored mast-web SPA in
+# web/vendor/mast-web/ tracks the latest go-steer/mast-web release.
+# Opens or updates a single PR on bot/mast-web-pin-check when a newer
+# release is available, authored by go-steer-bot[bot] so CI runs and
+# the shared review-gate workflow recognizes it as a bot PR.
+on:
+  schedule:
+    # Wednesdays at 06:37 UTC (non-zero minute to avoid GHA's minute-0 spike).
+    - cron: '37 6 * * 3'
+  workflow_dispatch:
+
+# GITHUB_TOKEN is read-only (checkout + upstream release API read).
+# Branch push and PR creation use the go-steer-bot App token minted below.
+permissions: {}
+
+concurrency:
+  group: mast-web-pin-check
+  cancel-in-progress: false
+
+env:
+  BRANCH: bot/mast-web-pin-check
+  BODY_FILE: mast-web-pin-pr-body.md
+
+jobs:
+  check:
+    name: check
+    if: github.repository == 'go-steer/substrate-scope'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # hack/check-mast-web-pin.sh reads GITHUB_STEP_SUMMARY directly rather
+      # than through step env: (step env evaluates before the runner creates
+      # this step's summary file).
+      - name: Check mast-web pin drift
+        id: drift
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_BODY_FILE: ${{ runner.temp }}/${{ env.BODY_FILE }}
+        run: hack/check-mast-web-pin.sh
+
+      - name: Refresh vendored mast-web
+        if: steps.drift.outputs.drift == 'true'
+        env:
+          LATEST_TAG: ${{ steps.drift.outputs.latest_tag }}
+          LATEST_COMMIT: ${{ steps.drift.outputs.latest_commit }}
+        run: |
+          set -euo pipefail
+          hack/vendor-mast-web.sh "$LATEST_TAG"
+          got_commit=$(sed -n 's/^commit: //p' web/vendor/mast-web/VERSION | head -n 1)
+          if [[ "$got_commit" != "$LATEST_COMMIT" ]]; then
+            echo "::error::vendored commit ($got_commit) did not match resolved release commit ($LATEST_COMMIT)"
+            exit 1
+          fi
+
+      # Mint on every run (not gated on drift) so rotated keys or a missing
+      # go-steer-bot installation surface immediately rather than only when
+      # an upstream release finally lands. Explicitly scoped to least
+      # privilege (contents + pull-requests write on this repo only).
+      - name: Mint App token
+        id: app-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ secrets.GOSTEER_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.GOSTEER_BOT_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      # Fixed branch name so re-runs refresh the existing PR in place.
+      # No labels: substrate-scope uses the default GitHub label set, and
+      # referencing a missing label fails this step.
+      - name: Open / update auto-PR
+        if: steps.drift.outputs.drift == 'true'
+        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          branch: ${{ env.BRANCH }}
+          base: main
+          add-paths: web/vendor/mast-web
+          author: 'go-steer-bot[bot] <317684643+go-steer-bot[bot]@users.noreply.github.com>'
+          committer: 'go-steer-bot[bot] <317684643+go-steer-bot[bot]@users.noreply.github.com>'
+          signoff: true
+          commit-message: |
+            chore(mast-web): bump vendored mast-web to ${{ steps.drift.outputs.latest_tag }}
+
+            Automated bump by .github/workflows/mast-web-pin-check.yml via
+            hack/vendor-mast-web.sh.
+          title: 'chore(mast-web): bump vendored mast-web to ${{ steps.drift.outputs.latest_tag }}'
+          body-path: ${{ runner.temp }}/${{ env.BODY_FILE }}
+          delete-branch: false
